@@ -826,8 +826,15 @@ __device__ __forceinline__ Splat4Coefficients loadFourCoefficients(
 		"packed coefficient widths");
 	const int pair = j >> 1;
 	Splat4Coefficients coefficients;
+#if defined(__GNUC__) || defined(__clang__)
 	memcpy(&coefficients.rows, __builtin_assume_aligned(row.coefficients + pair, 16), sizeof(coefficients.rows));
 	memcpy(&coefficients.slopes, __builtin_assume_aligned(collected.slope + pair, 8), sizeof(coefficients.slopes));
+#else
+	__assume((reinterpret_cast<size_t>(row.coefficients + pair) & 15u) == 0u);
+	__assume((reinterpret_cast<size_t>(collected.slope + pair) & 7u) == 0u);
+	memcpy(&coefficients.rows, row.coefficients + pair, sizeof(coefficients.rows));
+	memcpy(&coefficients.slopes, collected.slope + pair, sizeof(coefficients.slopes));
+#endif
 	return coefficients;
 }
 

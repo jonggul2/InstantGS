@@ -26,8 +26,11 @@ algorithm and its GPU execution.
 
 ## Installation
 
-Requires Linux, an NVIDIA GPU of compute capability 8.0 (Ampere) or newer and driver 575 or newer. The conda
-environment brings CUDA 12.9, PyTorch 2.8 and the compiler, so no system CUDA toolkit is needed; creating it
+Requires Linux or Windows (x64), an NVIDIA GPU of compute capability 8.0 (Ampere) or newer and driver 575 or newer.
+
+### Linux
+
+The conda environment brings CUDA 12.9, PyTorch 2.8 and the compiler, so no system CUDA toolkit is needed; creating it
 compiles the CUDA extensions and the viewer for your GPU.
 
 ```bash
@@ -35,6 +38,20 @@ git clone https://github.com/jonggul2/InstantGS.git
 cd InstantGS
 conda env create --file environment.yml
 conda activate instantgs
+```
+
+### Windows
+
+Requires Visual Studio 2022 Build Tools (Desktop development with C++) and CUDA Toolkit 12.8 or newer. Run from an
+**x64 Native Tools Command Prompt for VS 2022**:
+
+```bat
+git clone https://github.com/jonggul2/InstantGS.git
+cd InstantGS
+conda env create --file environment-windows.yml
+conda activate instantgs
+pip install torch --index-url https://download.pytorch.org/whl/cu128
+pip install --no-build-isolation .
 ```
 
 ## Datasets

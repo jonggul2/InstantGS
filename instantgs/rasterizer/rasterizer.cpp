@@ -9,6 +9,9 @@
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 using pair_capacity::PairCountTracker;
 using pair_capacity::ReadbackSlot;
@@ -18,7 +21,15 @@ using pair_capacity::throwIfOverflowed;
 
 static int getHigherMsb(unsigned int n)
 {
+#ifdef _MSC_VER
+	if (n == 0u)
+		return 0;
+	unsigned long idx = 0;
+	_BitScanReverse(&idx, n);
+	return static_cast<int>(idx + 1);
+#else
 	return n == 0u ? 0 : 32 - __builtin_clz(n);
+#endif
 }
 
 static ImageTileSplitRule imageTileSplitRule(const unsigned int* d_count, unsigned int cap, int num_tiles,

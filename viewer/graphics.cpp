@@ -29,7 +29,7 @@ struct Shader {
     VkShaderModule module = VK_NULL_HANDLE;
 
     Shader(VkDevice d, const char* name) : device(d) {
-        const auto path = std::filesystem::read_symlink("/proc/self/exe").parent_path() / "shaders" / name;
+        const auto path = executable_dir() / "shaders" / name;
         std::ifstream file(path, std::ios::binary | std::ios::ate);
         const std::streamoff bytes = file.tellg();
         if (bytes <= 0 || bytes % 4)

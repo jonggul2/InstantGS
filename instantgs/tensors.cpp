@@ -1,6 +1,10 @@
 #include <cuda.h>
 #include <cuda_runtime_api.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
@@ -27,10 +31,17 @@ constexpr double kScratchHeadroom = 0.125;
 template <typename Entry>
 Entry driverEntry(const char* name)
 {
+#ifdef _WIN32
+	static HMODULE const driver = LoadLibraryA("nvcuda.dll");
+	void* const entry = driver ? reinterpret_cast<void*>(GetProcAddress(driver, name)) : nullptr;
+	TORCH_CHECK(entry != nullptr, name, ": error ", GetLastError());
+	return reinterpret_cast<Entry>(entry);
+#else
 	static void* const driver = dlopen("libcuda.so.1", RTLD_NOW);
 	void* const entry = driver ? dlsym(driver, name) : nullptr;
 	TORCH_CHECK(entry != nullptr, name, ": ", dlerror());
 	return reinterpret_cast<Entry>(entry);
+#endif
 }
 #define DRIVER(name) driverEntry<decltype(&name)>(#name)
 
@@ -428,6 +439,8 @@ at::Tensor renderForward(const at::Tensor& background, const GaussianParameters&
 	return color_buffer;
 }
 
-template RenderForward renderForward<FORWARD::Variant::kRender>;
-template RenderForward renderForward<FORWARD::Variant::kRenderFP16>;
+template at::Tensor renderForward<FORWARD::Variant::kRender>(const at::Tensor&, const GaussianParameters&,
+	const Camera&, int, float, ForwardScratch&, const at::Tensor&, float);
+template at::Tensor renderForward<FORWARD::Variant::kRenderFP16>(const at::Tensor&, const GaussianParameters&,
+	const Camera&, int, float, ForwardScratch&, const at::Tensor&, float);
 }
