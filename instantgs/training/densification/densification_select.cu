@@ -2,7 +2,13 @@
 #include "common/cuda.cuh"
 #include <cub/device/device_scan.cuh>
 #include <cub/device/device_select.cuh>
+#if CUB_VERSION >= 300000
+#include <thrust/iterator/counting_iterator.h>
+using CountingIterator = thrust::counting_iterator<int64_t>;
+#else
 #include <cub/iterator/counting_input_iterator.cuh>
+using CountingIterator = cub::CountingInputIterator<int64_t>;
+#endif
 
 __global__ void __launch_bounds__(kReadbackThreads)
 eventReadbackCUDA(const int64_t* __restrict__ dev, const int words,
@@ -36,7 +42,7 @@ void launchEventReadback(const int64_t* dev, int words, int64_t* mapped, unsigne
 cudaError_t flaggedGaussians(void* scratch, size_t& bytes, bool* flags, int64_t* gaussians, int64_t* count,
 	int n, cudaStream_t stream)
 {
-	return cub::DeviceSelect::Flagged(scratch, bytes, cub::CountingInputIterator<int64_t>(0), flags, gaussians, count,
+	return cub::DeviceSelect::Flagged(scratch, bytes, CountingIterator(0), flags, gaussians, count,
 		n, stream);
 }
 
@@ -44,7 +50,7 @@ cudaError_t unprunedGaussians(void* scratch, size_t& bytes, const bool* flags, i
 	int n, cudaStream_t stream)
 {
 	const KeepGaussian keep{flags};
-	const cub::CountingInputIterator<int64_t> iota(0);
+	const CountingIterator iota(0);
 	return cub::DeviceSelect::If(scratch, bytes, iota, gaussians, count, n, keep, stream);
 }
 

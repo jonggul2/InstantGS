@@ -11,6 +11,9 @@
 #include <cstring>
 #include <cub/block/block_reduce.cuh>
 #include <cuda/atomic>
+#if CUB_VERSION >= 300000
+#include <cuda/functional>
+#endif
 #include <type_traits>
 namespace cg = cooperative_groups;
 REGISTER_PAIR_OVERFLOW_TU
@@ -1112,7 +1115,11 @@ __device__ __forceinline__ uint32_t storeTile(const cg::thread_block& block, con
 		last = 0u;
 	if constexpr (kStoresTraining<VARIANT>)
 	{
+#if CUB_VERSION >= 300000
+		last = BlockReduce(temp_storage).Reduce(last & kContributorMask, ::cuda::maximum<>{});
+#else
 		last = BlockReduce(temp_storage).Reduce(last & kContributorMask, cub::Max());
+#endif
 		if (block.thread_rank() == 0)
 		{
 			max_contrib[tile_id] = last;
