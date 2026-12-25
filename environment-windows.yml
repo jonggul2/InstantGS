@@ -1,0 +1,18 @@
+name: instantgs
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.11
+  - pip
+  - setuptools
+  - wheel
+  - ninja
+  - glfw>=3.3
+  - glslang
+  - libvulkan-loader
+  - vulkan-headers
+  - pillow>=12.3.0
+  - numpy
+  - libdeflate
+  - libjpeg-turbo

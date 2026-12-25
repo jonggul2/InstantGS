@@ -1,4 +1,5 @@
 import os
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from utils.image_prefetch import ImagePrefetch, decode_pool
@@ -17,7 +18,8 @@ class SceneManager:
         return prefetch, cam_extrinsics
 
     def __iter__(self):
-        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        if sys.platform != "win32":
+            os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         with ThreadPoolExecutor(max_workers=1) as pool:
             ready = pool.submit(retain_cuda_context)
             import torch

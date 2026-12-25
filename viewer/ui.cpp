@@ -23,12 +23,14 @@ namespace {
 constexpr ImU32 white = IM_COL32(248,250,253,255), grey = IM_COL32(185,194,202,255);
 constexpr ImU32 mint = IM_COL32(123,233,205,255), line = IM_COL32(255,255,255,36), soft = IM_COL32(255,255,255,19);
 
-OverlayFonts load_overlay_fonts(const std::string& dir) {
+OverlayFonts load_overlay_fonts(const std::filesystem::path& dir) {
     auto load = [&](const char* file, float size) {
-        const auto path = dir + "/" + file;
+        const auto path = dir / file;
+        const auto u8 = path.u8string();
+        const std::string s(u8.begin(), u8.end());
         if (std::filesystem::is_regular_file(path))
-            if (auto* font = ImGui::GetIO().Fonts->AddFontFromFileTTF(path.c_str(), size)) return font;
-        throw std::runtime_error(std::string(std::strerror(ENOENT)) + ": '" + path + "'");
+            if (auto* font = ImGui::GetIO().Fonts->AddFontFromFileTTF(s.c_str(), size)) return font;
+        throw std::runtime_error(std::string(std::strerror(ENOENT)) + ": '" + s + "'");
     };
     return {load("Inter-Regular.ttf", 13), load("Inter-SemiBold.ttf", 24)};
 }
@@ -226,7 +228,7 @@ void Overlay::init(GLFWwindow* window, VkCore& vk, Presenter& presenter) {
                              {ImGuiCol_Border, line}, {ImGuiCol_Header, soft},
                              {ImGuiCol_HeaderHovered, line}, {ImGuiCol_HeaderActive, line}})
         ImGui::GetStyle().Colors[id] = ImGui::ColorConvertU32ToFloat4(color);
-    fonts_ = load_overlay_fonts((std::filesystem::read_symlink("/proc/self/exe").parent_path() / "fonts").string());
+    fonts_ = load_overlay_fonts(executable_dir() / "fonts");
     if (!ImGui_ImplGlfw_InitForVulkan(window, true)) throw std::runtime_error("ImGui GLFW backend init failed");
     ImGui_ImplVulkan_InitInfo info{};
     info.ApiVersion = VK_API_VERSION_1_2;

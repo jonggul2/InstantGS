@@ -1,6 +1,10 @@
 #include <Python.h>
 #include <cuda.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <stdexcept>
 #include <string>
 
@@ -15,9 +19,15 @@ struct ReleaseGIL
 template <typename Function, typename... Args>
 void driverCall(void* driver, const char* name, Args... args)
 {
+#ifdef _WIN32
+	const auto function = reinterpret_cast<Function>(GetProcAddress(static_cast<HMODULE>(driver), name));
+	if (!function)
+		throw std::runtime_error(std::string(name) + ": error " + std::to_string(GetLastError()));
+#else
 	const auto function = reinterpret_cast<Function>(dlsym(driver, name));
 	if (!function)
 		throw std::runtime_error(std::string(name) + ": " + dlerror());
+#endif
 	const CUresult status = function(args...);
 	if (status != CUDA_SUCCESS)
 	{
@@ -36,11 +46,18 @@ PyObject* retainCudaContext(PyObject*, PyObject* args)
 	try
 	{
 		const ReleaseGIL unlocked;
-		static void* const driver = [] {
+		static void* const driver = []() -> void* {
+#ifdef _WIN32
+			HMODULE library = LoadLibraryA("nvcuda.dll");
+			if (!library)
+				throw std::runtime_error("nvcuda.dll: error " + std::to_string(GetLastError()));
+			return library;
+#else
 			void* library = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
 			if (!library)
 				throw std::runtime_error(dlerror());
 			return library;
+#endif
 		}();
 		CUdevice device;
 		CUcontext context;

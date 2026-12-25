@@ -1,6 +1,13 @@
 #include "vulkan.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#include <vulkan/vulkan_win32.h>
+#undef OPAQUE
+#undef ERROR
+#else
 #include <unistd.h>
+#endif
 #include <vulkan/vulkan.hpp>
 
 #include <cstring>
@@ -13,6 +20,17 @@ void vk_check(VkResult r, const char* what) {
 
 void cuda_check(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
+
+std::filesystem::path executable_dir() {
+#ifdef _WIN32
+    wchar_t path[32768];
+    const DWORD n = GetModuleFileNameW(nullptr, path, 32768);
+    if (n == 0 || n >= 32768) throw std::runtime_error("GetModuleFileNameW failed");
+    return std::filesystem::path(path).parent_path();
+#else
+    return std::filesystem::read_symlink("/proc/self/exe").parent_path();
+#endif
 }
 
 void VkCore::create_instance(const std::vector<const char*>& instance_extensions) {
@@ -40,7 +58,13 @@ void VkCore::create_device(int cuda_device, VkSurfaceKHR surface) {
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         p2.pNext = &id;
         vkGetPhysicalDeviceProperties2(d, &p2);
-        if (std::memcmp(id.deviceUUID, prop.uuid.bytes, VK_UUID_SIZE) == 0) {
+#ifdef _WIN32
+        const bool match = std::memcmp(id.deviceUUID, prop.uuid.bytes, VK_UUID_SIZE) == 0 ||
+                           (id.deviceLUIDValid && std::memcmp(id.deviceLUID, prop.luid, VK_LUID_SIZE) == 0);
+#else
+        const bool match = std::memcmp(id.deviceUUID, prop.uuid.bytes, VK_UUID_SIZE) == 0;
+#endif
+        if (match) {
             phys = d;
             break;
         }
@@ -65,7 +89,11 @@ void VkCore::create_device(int cuda_device, VkSurfaceKHR surface) {
     }
     if (!found) throw std::runtime_error("no graphics queue family with required surface support");
 
+#ifdef _WIN32
+    std::vector<const char*> ext = {VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME, VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME};
+#else
     std::vector<const char*> ext = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME};
+#endif
     if (surface != VK_NULL_HANDLE) ext.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -88,9 +116,16 @@ void VkCore::create_device(int cuda_device, VkSurfaceKHR surface) {
     ci.ppEnabledExtensionNames = ext.data();
     vk_check(vkCreateDevice(phys, &ci, nullptr, &device), "vkCreateDevice");
     vkGetDeviceQueue(device, queue_family, 0, &queue);
+#ifdef _WIN32
+    get_memory_win32_handle = vkGetDeviceProcAddr(device, "vkGetMemoryWin32HandleKHR");
+    get_semaphore_win32_handle = vkGetDeviceProcAddr(device, "vkGetSemaphoreWin32HandleKHR");
+    if (!get_memory_win32_handle || !get_semaphore_win32_handle)
+        throw std::runtime_error("vkGetMemoryWin32HandleKHR / vkGetSemaphoreWin32HandleKHR missing");
+#else
     get_memory_fd = (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(device, "vkGetMemoryFdKHR");
     get_semaphore_fd = (PFN_vkGetSemaphoreFdKHR)vkGetDeviceProcAddr(device, "vkGetSemaphoreFdKHR");
     if (!get_memory_fd || !get_semaphore_fd) throw std::runtime_error("vkGetMemoryFdKHR / vkGetSemaphoreFdKHR missing");
+#endif
     VkCommandPoolCreateInfo pc{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pc.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pc.queueFamilyIndex = queue_family;
@@ -122,8 +157,13 @@ void SharedImage::create(VkCore& vk, int w, int h) {
     vkGetPhysicalDeviceFormatProperties(vk.phys, format, &fp);
     if (!(fp.linearTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT))
         throw std::runtime_error("R8G8B8A8_UNORM linear images cannot be a blit source on this device");
+#ifdef _WIN32
+    constexpr auto kMemHandleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+#else
+    constexpr auto kMemHandleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+#endif
     VkExternalMemoryImageCreateInfo ext_info{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
-    ext_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    ext_info.handleTypes = kMemHandleType;
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.pNext = &ext_info;
     ci.imageType = VK_IMAGE_TYPE_2D;
@@ -140,7 +180,7 @@ void SharedImage::create(VkCore& vk, int w, int h) {
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(vk.device, image, &req);
     VkExportMemoryAllocateInfo export_info{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
-    export_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    export_info.handleTypes = kMemHandleType;
     VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
     dedicated.image = image;
     export_info.pNext = &dedicated;
@@ -158,9 +198,22 @@ void SharedImage::create(VkCore& vk, int w, int h) {
     if (pitch % 4 != 0 || offset % 4 != 0 || pitch < 4 * (VkDeviceSize)w)
         throw std::runtime_error("the shared image's row layout is not 4-byte aligned RGBA8 rows");
 
+#ifdef _WIN32
+    VkMemoryGetWin32HandleInfoKHR handle_info{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR, nullptr, memory, kMemHandleType};
+    HANDLE handle = nullptr;
+    vk_check(((PFN_vkGetMemoryWin32HandleKHR)vk.get_memory_win32_handle)(vk.device, &handle_info, &handle), "vkGetMemoryWin32HandleKHR");
+    cudaExternalMemoryHandleDesc md{};
+    md.type = cudaExternalMemoryHandleTypeOpaqueWin32;
+    md.handle.win32.handle = handle;
+    md.size = req.size;
+    md.flags = cudaExternalMemoryDedicated;
+    const cudaError_t e = cudaImportExternalMemory(&ext, &md);
+    CloseHandle(handle);   // CUDA duplicates the Win32 handle rather than taking ownership
+    cuda_check(e, "cudaImportExternalMemory");
+#else
     VkMemoryGetFdInfoKHR fd_info{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
     fd_info.memory = memory;
-    fd_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    fd_info.handleType = kMemHandleType;
     int fd = -1;
     vk_check(vk.get_memory_fd(vk.device, &fd_info, &fd), "vkGetMemoryFdKHR");
     cudaExternalMemoryHandleDesc md{};
@@ -173,6 +226,7 @@ void SharedImage::create(VkCore& vk, int w, int h) {
         close(fd);   // CUDA owns the fd only on success
         cuda_check(e, "cudaImportExternalMemory");
     }
+#endif
     cudaExternalMemoryBufferDesc bd{};
     bd.offset = 0;
     bd.size = req.size;
@@ -217,8 +271,13 @@ void SharedImage::destroy(VkCore& vk) {
 }
 
 void TimelineSync::create(VkCore& vk) {
+#ifdef _WIN32
+    constexpr auto kSemHandleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+#else
+    constexpr auto kSemHandleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+#endif
     VkExportSemaphoreCreateInfo export_info{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
-    export_info.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    export_info.handleTypes = kSemHandleType;
     VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
     type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
     type.initialValue = 0;
@@ -226,9 +285,20 @@ void TimelineSync::create(VkCore& vk) {
     VkSemaphoreCreateInfo ci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     ci.pNext = &type;
     vk_check(vkCreateSemaphore(vk.device, &ci, nullptr, &semaphore), "vkCreateSemaphore (timeline)");
+#ifdef _WIN32
+    VkSemaphoreGetWin32HandleInfoKHR hi{VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR, nullptr, semaphore, kSemHandleType};
+    HANDLE handle = nullptr;
+    vk_check(((PFN_vkGetSemaphoreWin32HandleKHR)vk.get_semaphore_win32_handle)(vk.device, &hi, &handle), "vkGetSemaphoreWin32HandleKHR");
+    cudaExternalSemaphoreHandleDesc d{};
+    d.type = cudaExternalSemaphoreHandleTypeTimelineSemaphoreWin32;
+    d.handle.win32.handle = handle;
+    const cudaError_t e = cudaImportExternalSemaphore(&ext, &d);
+    CloseHandle(handle);
+    cuda_check(e, "cudaImportExternalSemaphore");
+#else
     VkSemaphoreGetFdInfoKHR fi{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR};
     fi.semaphore = semaphore;
-    fi.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    fi.handleType = kSemHandleType;
     int fd = -1;
     vk_check(vk.get_semaphore_fd(vk.device, &fi, &fd), "vkGetSemaphoreFdKHR");
     cudaExternalSemaphoreHandleDesc d{};
@@ -239,6 +309,7 @@ void TimelineSync::create(VkCore& vk) {
         close(fd);
         cuda_check(e, "cudaImportExternalSemaphore");
     }
+#endif
 }
 
 void TimelineSync::cuda_wait(uint64_t v, cudaStream_t s) const {

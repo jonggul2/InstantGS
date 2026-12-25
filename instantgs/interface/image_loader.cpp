@@ -3,12 +3,16 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #include <immintrin.h>
 #include <jpeglib.h>
 #include <libdeflate.h>
@@ -92,9 +96,11 @@ struct ResizeWeights {
 
 // Only these functions use AVX2, so that a CPU without it can load the module. Tree PRE would copy the sums of the
 // inner loops at every step.
+#ifndef _MSC_VER
 #pragma GCC push_options
 #pragma GCC target("avx2")
 #pragma GCC optimize("no-tree-pre")
+#endif
 
 struct WeightedSums {
   __m256i low, high;
@@ -202,6 +208,47 @@ void splitRow(const uint8_t* input, size_t width, size_t plane_size, uint8_t* ou
 void undoFilters(const uint8_t* input, size_t input_stride, int pixel_bytes, int width, uint8_t* output,
                  size_t output_stride)
 {
+#ifdef _MSC_VER
+  const auto load = [&](const uint8_t* bytes, size_t step) {
+    alignas(kVectorBytes) uint32_t pixels[kBlockRows];
+    for (int row = 0; row < kBlockRows; ++row)
+      std::memcpy(&pixels[row], bytes + row * step, sizeof(uint32_t));
+    return _mm256_load_si256(reinterpret_cast<const __m256i*>(pixels));
+  };
+  const auto ge_u8 = [](__m256i a, __m256i b) { return _mm256_cmpeq_epi8(_mm256_max_epu8(a, b), a); };
+  const __m256i rows = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), rows_above = _mm256_setr_epi32(7, 0, 1, 2, 3, 4, 5, 6);
+  const __m256i zero = _mm256_setzero_si256(), half_mask = _mm256_set1_epi8(0x7F);
+  const __m256i filter = _mm256_shuffle_epi8(load(input, input_stride),
+      _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12)));
+  const uint8_t* const above = output + (kBlockRows - 1) * output_stride;
+  __m256i left = zero, corner = zero;
+  alignas(kVectorBytes) uint32_t out_pixels[kBlockRows];
+  for (int step = 0; step < width + kBlockRows - 1; ++step) {
+    const __m256i filtered = _mm256_and_si256(
+        load(input + 1 + step * pixel_bytes, input_stride - pixel_bytes),
+        _mm256_cmpgt_epi32(_mm256_set1_epi32(step + 1), rows));
+    uint32_t top;
+    std::memcpy(&top, above + step * kChannels, sizeof(top));
+    const __m256i up = _mm256_insert_epi32(_mm256_permutevar8x32_epi32(left, rows_above), static_cast<int>(top), 0);
+    const __m256i average = _mm256_add_epi8(
+        _mm256_and_si256(left, up), _mm256_and_si256(_mm256_srli_epi16(_mm256_xor_si256(left, up), 1), half_mask));
+    const __m256i low = _mm256_min_epu8(left, up), high = _mm256_max_epu8(left, up);
+    const __m256i to_low = _mm256_subs_epu8(corner, low), to_high = _mm256_subs_epu8(high, corner);
+    const __m256i low_or_corner = _mm256_blendv_epi8(
+        corner, low, _mm256_and_si256(ge_u8(to_low, to_high), ge_u8(_mm256_sub_epi8(to_low, to_high), to_high)));
+    const __m256i paeth = _mm256_blendv_epi8(
+        low_or_corner, high, _mm256_and_si256(ge_u8(to_high, to_low), ge_u8(_mm256_sub_epi8(to_high, to_low), to_low)));
+    __m256i predicted = _mm256_blendv_epi8(zero, left, _mm256_cmpeq_epi8(filter, _mm256_set1_epi8(kLeft)));
+    predicted = _mm256_blendv_epi8(predicted, up, _mm256_cmpeq_epi8(filter, _mm256_set1_epi8(kUp)));
+    predicted = _mm256_blendv_epi8(predicted, average, _mm256_cmpeq_epi8(filter, _mm256_set1_epi8(kAverage)));
+    predicted = _mm256_blendv_epi8(predicted, paeth, _mm256_cmpeq_epi8(filter, _mm256_set1_epi8(kPaeth)));
+    left = _mm256_add_epi8(filtered, predicted);
+    corner = up;
+    _mm256_store_si256(reinterpret_cast<__m256i*>(out_pixels), left);
+    for (int row = 0; row < kBlockRows; ++row)
+      std::memcpy(output + row * output_stride + (step - row) * kChannels, &out_pixels[row], sizeof(uint32_t));
+  }
+#else
   typedef uint32_t Pixels __attribute__((vector_size(kVectorBytes)));
   typedef uint8_t Bytes __attribute__((vector_size(kVectorBytes)));
   const auto load = [&](const uint8_t* bytes, size_t step) {
@@ -239,9 +286,12 @@ void undoFilters(const uint8_t* input, size_t input_stride, int pixel_bytes, int
       std::memcpy(output + row * output_stride + (step - row) * kChannels, &pixel, sizeof(pixel));
     }
   }
+#endif
 }
 
+#ifndef _MSC_VER
 #pragma GCC pop_options
+#endif
 
 int roundUp(int value, int multiple)
 {
@@ -321,7 +371,11 @@ uint32_t bigEndian(std::string_view bytes)
 {
   uint32_t value;
   std::memcpy(&value, bytes.data(), sizeof(value));
+#ifdef _MSC_VER
+  return _byteswap_ulong(value);
+#else
   return __builtin_bswap32(value);
+#endif
 }
 
 struct PngChunk {
@@ -382,6 +436,21 @@ void decodePng(std::string_view file, const Planes& output)
   writeImage(read_row, width, height, output);
 }
 
+bool cpuSupportsAvx2()
+{
+#ifdef _MSC_VER
+  int n[4] = {}, a[4] = {}, b[4] = {};
+  __cpuid(n, 0);
+  __cpuid(a, 1);
+  if (n[0] < 7 || (a[2] & 0x18000000) != 0x18000000 || (_xgetbv(0) & 6) != 6)
+    return false;
+  __cpuidex(b, 7, 0);
+  return (b[1] & (1 << 5)) != 0;
+#else
+  return __builtin_cpu_supports("avx2");
+#endif
+}
+
 // False if Pillow has to read the file. The output may then hold a part of the image.
 bool decodeImage(const ByteArray& file, ByteArray output)
 {
@@ -389,7 +458,7 @@ bool decodeImage(const ByteArray& file, ByteArray output)
   const std::string_view bytes(reinterpret_cast<const char*>(file.data()), file.size());
   const Planes planes{output.mutable_data(), static_cast<int>(output.shape(2)), static_cast<int>(output.shape(1))};
   const py::gil_scoped_release release;
-  if (!__builtin_cpu_supports("avx2"))
+  if (!cpuSupportsAvx2())
     return false;
   try {
     if (bytes.substr(0, kPngStart.size()) == kPngStart)
