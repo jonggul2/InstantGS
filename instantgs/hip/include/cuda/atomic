@@ -1,0 +1,24 @@
+#pragma once
+// The two cuda::atomic_ref uses in InstantGS: a release store and an acquire load of a device-wide flag.
+namespace cuda
+{
+struct thread_scope_device {};
+enum memory_order { memory_order_relaxed, memory_order_acquire, memory_order_release, memory_order_seq_cst };
+template <typename T, typename Scope>
+struct atomic_ref
+{
+	T* word;
+	__device__ explicit atomic_ref(T& w) : word(&w) {}
+	__device__ void store(const T value, memory_order) const
+	{
+		__threadfence();
+		atomicExch(word, value);
+	}
+	__device__ T load(memory_order) const
+	{
+		const T value = *const_cast<volatile T*>(word);
+		__threadfence();
+		return value;
+	}
+};
+}

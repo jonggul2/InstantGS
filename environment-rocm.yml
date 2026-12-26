@@ -1,0 +1,15 @@
+# For AMD GPUs. PyTorch's ROCm build comes from PyTorch's own wheel index and the package is built after it,
+# so both are installed with pip once the environment exists (see README.md).
+name: instantgs-rocm
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.12
+  - pip
+  - gcc_linux-64=13
+  - gxx_linux-64=13
+  - pillow
+  - numpy
+  - libdeflate
+  - libjpeg-turbo

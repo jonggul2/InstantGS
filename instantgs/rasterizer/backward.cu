@@ -79,9 +79,13 @@ struct BucketPixel2Gate
 
 __device__ __forceinline__ unsigned long long mulWide(const uint32_t a, const uint32_t b)
 {
+#ifdef __HIP_PLATFORM_AMD__
+	return (unsigned long long)a * (unsigned long long)b;
+#else
 	unsigned long long r;
 	asm("mul.wide.u32 %0, %1, %2;" : "=l"(r) : "r"(a), "r"(b));
 	return r;
+#endif
 }
 __device__ __forceinline__ uint32_t half2Bits(const __half2 h)
 {
@@ -95,10 +99,14 @@ __device__ __forceinline__ __half2 bitsHalf2(const uint32_t b)
 template <uint32_t BIT>
 __device__ __forceinline__ uint32_t laneSelect(const uint32_t lane, const uint32_t a, const uint32_t b)
 {
+#ifdef __HIP_PLATFORM_AMD__
+	return (lane & BIT) != 0u ? a : b;
+#else
 	uint32_t r;
 	asm("{ .reg .pred p; .reg .b32 t; and.b32 t, %1, %2; setp.ne.b32 p, t, 0; selp.b32 %0, %3, %4, p; }"
 		: "=r"(r) : "r"(lane), "n"(BIT), "r"(a), "r"(b));
 	return r;
+#endif
 }
 template <uint32_t BIT>
 __device__ __forceinline__ float laneSelect(const uint32_t lane, const float a, const float b)
@@ -164,6 +172,15 @@ __device__ __forceinline__ BucketReduction bucketReductionLane(const uint32_t la
 	return reduction;
 }
 
+#ifdef __HIP_PLATFORM_AMD__
+// The CUDA path reduces a bucket's sums across lanes with tensor-core mma.sync. AMD cards have no
+// such instruction, so that path sums plain per-lane values instead (see bucketReduceGaussian).
+__device__ __forceinline__ float pairSum(const __half2 v)
+{
+	const float2 f = __half22float2(v);
+	return f.x + f.y;
+}
+#else
 __device__ __forceinline__ float4 mma16816(const __half2 a0, const __half2 a1, const __half2 a2, const __half2 a3,
 	const uint32_t b0, const uint32_t b1)
 {
@@ -182,6 +199,7 @@ __device__ __forceinline__ float4 mma1688(const __half2 a0, const __half2 a1, co
 		: "r"(half2Bits(a0)), "r"(half2Bits(a1)), "r"(b), "f"(0.0f));
 	return d;
 }
+#endif
 
 template <bool ABS_GRAD>
 __device__ __forceinline__ void prefetchGaussianReductionLines(const int g, const int opacity_index,
@@ -198,6 +216,55 @@ __device__ __forceinline__ void bucketReduceGaussian(const BucketReduction& redu
 	const int gid, const float dx, const float dy0, const float3 conic, const BucketSums& sums,
 	const float opacity_exponent, float* __restrict__ cov2D_depth)
 {
+#ifdef __HIP_PLATFORM_AMD__
+	// Every gradient field is a sum over the 16 lanes (columns) of the tile of a value each
+	// lane can form from its own column sums and its own dx, so no weighted cross-lane product is
+	// needed. (The CUDA path gets these sums from tensor-core mma.sync, which AMD cards lack; the Metal
+	// ports of InstantGS sum plain per-lane moments in the same way.) The 11 values are folded with
+	// a halving tree: in each round a lane keeps the fields whose destination lane shares its bit and
+	// hands the others to its partner, 6 + 4 + 2 + 1 lane exchanges in all. Destinations are those of
+	// bucketReductionLane: 0 mean x, 8 mean y, 4/12/1 conic a/b/c, 7 opacity, 3/11/15 colour, 2/10 abs.
+	const float S = pairSum(sums.w0), Sr = pairSum(sums.w1), Srr = pairSum(sums.w2);
+	const float U = fmaf(dy0, S, -Sr);
+	const float V = dx * S;
+	const float MX = fmaf(conic.x, V, conic.y * U);
+	const float MY = fmaf(conic.z, U, conic.y * V);
+	const float CA = dx * V;
+	const float CB = dx * U;
+	const float CC = fmaf(dy0, U - Sr, Srr);
+	const float C0 = pairSum(sums.grad_color[0]), C1 = pairSum(sums.grad_color[1]),
+		C2 = pairSum(sums.grad_color[2]);
+	float AX = 0.0f, AY = 0.0f;
+	if constexpr (ABS_GRAD)
+	{
+		AX = pairSum(sums.s_ax);
+		AY = pairSum(sums.s_ay);
+	}
+	// Round 1, partner lane ^ 1. Even lanes keep {MX, AX, CA, MY, AY, CB}, odd lanes {CC, C0, S, C1, C2}.
+	const float q0 = laneSelect<1u>(lane, CC, MX) + amdLaneXor<1u>(laneSelect<1u>(lane, MX, CC));
+	const float q1 = laneSelect<1u>(lane, C0, AX) + amdLaneXor<1u>(laneSelect<1u>(lane, AX, C0));
+	const float q2 = laneSelect<1u>(lane, S, CA) + amdLaneXor<1u>(laneSelect<1u>(lane, CA, S));
+	const float q3 = laneSelect<1u>(lane, C1, MY) + amdLaneXor<1u>(laneSelect<1u>(lane, MY, C1));
+	const float q4 = laneSelect<1u>(lane, C2, AY) + amdLaneXor<1u>(laneSelect<1u>(lane, AY, C2));
+	const float q5 = laneSelect<1u>(lane, 0.0f, CB) + amdLaneXor<1u>(laneSelect<1u>(lane, CB, 0.0f));
+	// Round 2, partner lane ^ 2. K is kept where bit 1 is clear, L where it is set.
+	const float K1 = laneSelect<1u>(lane, 0.0f, q2), K2 = laneSelect<1u>(lane, 0.0f, q3);
+	const float L1 = laneSelect<1u>(lane, q2, q4), L2 = laneSelect<1u>(lane, q3, 0.0f),
+		L3 = laneSelect<1u>(lane, q4, 0.0f);
+	const float p0 = laneSelect<2u>(lane, q1, q0) + amdLaneXor<2u>(laneSelect<2u>(lane, q0, q1));
+	const float p1 = laneSelect<2u>(lane, L1, K1) + amdLaneXor<2u>(laneSelect<2u>(lane, K1, L1));
+	const float p2 = laneSelect<2u>(lane, L2, K2) + amdLaneXor<2u>(laneSelect<2u>(lane, K2, L2));
+	const float p3 = laneSelect<2u>(lane, L3, q5) + amdLaneXor<2u>(laneSelect<2u>(lane, q5, L3));
+	// Round 3, partner lane ^ 4. Lanes with (lane & 3) == 2 hold the two abs sums in p0, p1.
+	const bool abs_lane = (lane & 3u) == 2u;
+	const float keep1 = abs_lane ? p1 : p2;
+	const float pass0 = abs_lane ? 0.0f : p1;
+	const float m0 = laneSelect<4u>(lane, pass0, p0) + amdLaneXor<4u>(laneSelect<4u>(lane, p0, pass0));
+	const float m1 = laneSelect<4u>(lane, p3, keep1) + amdLaneXor<4u>(laneSelect<4u>(lane, keep1, p3));
+	// Round 4, partner lane ^ 8.
+	float lane_sum = laneSelect<8u>(lane, m1, m0);
+	lane_sum += amdLaneXor<8u>(laneSelect<8u>(lane, m0, m1));
+#else
 	const float4 d1 = mma16816(sums.grad_color[0], sums.grad_color[1], sums.w0, sums.w1, reduction.color_weight,
 		reduction.moment_weight);
 	const float4 d2 = mma1688(sums.w0, sums.w1, reduction.quad_weight);
@@ -230,18 +297,29 @@ __device__ __forceinline__ void bucketReduceGaussian(const BucketReduction& redu
 	k1 += __shfl_xor_sync(kFullMask, laneSelect<4u>(lane, s1, s3), 4);
 	float lane_sum = laneSelect<8u>(lane, k1, k0);
 	lane_sum += __shfl_xor_sync(kFullMask, laneSelect<8u>(lane, k0, k1), 8);
+#endif
 	if constexpr (HAS_COV2D_MAXT)
 	{
 		const uint32_t hit = __ballot_sync(kFullMask, sums.maxT_hit != 0u) >> (lane & kHalfWarp);
 		if ((hit & 0xffffu) != 0u && lane % kHalfWarp == 0u)
+#ifdef __HIP_PLATFORM_AMD__
+			*const_cast<volatile float*>(cov2D_depth + gid * kCov2DDepthFloats + kCov2DMaxTHit) = 1.0f;
+#else
 			asm volatile("st.relaxed.gpu.global.f32 [%0], %1;"
 				:: "l"(cov2D_depth + gid * kCov2DDepthFloats + kCov2DMaxTHit), "f"(1.0f));
+#endif
 	}
 	const float scale = reduction.scale * exp2Approx(-opacity_exponent * reduction.opacity);
 	const auto lane_addr = reinterpret_cast<uintptr_t>(reduction.base) + mulWide((uint32_t)gid, reduction.stride_bytes);
+#ifdef __HIP_PLATFORM_AMD__
+	const float lane_value = lane_sum * scale;
+	if (reduction.on != 0u && !(lane_value == 0.0f))
+		atomicAdd(reinterpret_cast<float*>(lane_addr), lane_value);
+#else
 	asm volatile("{ .reg .pred p; setp.ne.b32 p, %0, 0; setp.neu.and.f32 p, %2, 0f00000000, p;"
 		" @p red.relaxed.gpu.global.add.f32 [%1], %2; }"
 		:: "r"(reduction.on), "l"(lane_addr), "f"(lane_sum * scale));
+#endif
 }
 
 __device__ __forceinline__ uint32_t claimWork(const BACKWARD::BucketQueue& queue, const uint32_t lane,

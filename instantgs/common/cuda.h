@@ -1,4 +1,7 @@
 #pragma once
+#ifdef __HIP_PLATFORM_AMD__
+#include <chrono>
+#endif
 #include "common/formats.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -18,10 +21,19 @@ template <typename Arrived>
 void waitForMappedWord(cudaStream_t stream, const Arrived& arrived, const char* what)
 {
 	unsigned int spins = 0;
+#ifdef __HIP_PLATFORM_AMD__
+	// A card that stops delivering work (seen after a device page fault) would spin here
+	// forever, so the wait gives up after a minute.
+	const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+#endif
 	while (!arrived())
 	{
 		if ((++spins & 0xFFFFu) == 0u)
 		{
+#ifdef __HIP_PLATFORM_AMD__
+			if (std::chrono::steady_clock::now() > give_up)
+				throw std::runtime_error(std::string(what) + ": no word from the device after 60 s");
+#endif
 			const cudaError_t status = cudaStreamQuery(stream);
 			if (status != cudaErrorNotReady)
 			{

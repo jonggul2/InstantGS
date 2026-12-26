@@ -91,10 +91,15 @@ __device__ __forceinline__ unsigned int packExponents(const int s0, const int s1
 
 __device__ __forceinline__ void dequantizeWord(const unsigned int word, const unsigned int exponents, float (&value)[4])
 {
+#ifdef __HIP_PLATFORM_AMD__
+	const float2 lo = amdFp8x2ToFloat2((unsigned int)(word & 0xffffu));
+	const float2 hi = amdFp8x2ToFloat2((unsigned int)(word >> 16));
+#else
 	const float2 lo = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(
 		(__nv_fp8x2_storage_t)(word & 0xffffu), __NV_E4M3)));
 	const float2 hi = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(
 		(__nv_fp8x2_storage_t)(word >> 16), __NV_E4M3)));
+#endif
 	value[0] = __fmul_rn(lo.x, pow2(exponentByte(exponents, 0)));
 	value[1] = __fmul_rn(lo.y, pow2(exponentByte(exponents, 1)));
 	value[2] = __fmul_rn(hi.x, pow2(exponentByte(exponents, 2)));
@@ -171,7 +176,11 @@ __device__ __forceinline__ void storeGroupExponents(STORAGE::AdamExponent* __res
 __device__ __forceinline__ void dequantize(const std::make_unsigned_t<STORAGE::AdamElementWord> word, const uint2 record,
 	const int k, float& moment1, float& root)
 {
+#ifdef __HIP_PLATFORM_AMD__
+	const float2 value = amdFp8x2ToFloat2((unsigned int)word);
+#else
 	const float2 value = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)word, __NV_E4M3)));
+#endif
 	moment1 = __fmul_rn(value.x, e4m3::pow2(e4m3::exponentByte(record.x, k)));
 	root = __fmul_rn(value.y, e4m3::pow2(e4m3::exponentByte(record.y, k)));
 }

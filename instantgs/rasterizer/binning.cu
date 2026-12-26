@@ -127,18 +127,26 @@ __device__ __forceinline__ uint32_t binningTieDepth(uint32_t lo, int packed_begi
 template <uint32_t BIT>
 __device__ __forceinline__ uint32_t ballotBit(uint32_t x)
 {
+#ifdef __HIP_PLATFORM_AMD__
+	return __ballot_sync(0xffffffffu, (x & BIT) != 0u);
+#else
 	uint32_t r;
 	asm volatile("{\n\t.reg .pred p;\n\t.reg .b32 t;\n\tand.b32 t, %1, %2;\n\tsetp.ne.u32 p, t, 0;\n\t"
 		"vote.sync.ballot.b32 %0, p, 0xffffffff;\n\t}" : "=r"(r) : "r"(x), "n"(BIT));
 	return r;
+#endif
 }
 
 template <int K>
 __device__ __forceinline__ uint32_t bitToMask(uint32_t x)
 {
+#ifdef __HIP_PLATFORM_AMD__
+	return (uint32_t)((int32_t)(x << (31 - K)) >> 31);
+#else
 	uint32_t r;
 	asm("{\n\t.reg .b32 t;\n\tshl.b32 t, %1, %2;\n\tshr.s32 %0, t, 31;\n\t}" : "=r"(r) : "r"(x), "n"(31 - K));
 	return r;
+#endif
 }
 
 struct TieDepthBits
@@ -247,7 +255,9 @@ __global__ void __launch_bounds__(kTileRangeThreads) identifyTileRangesAndRankTi
 		if (__any_sync(kFullMask, tied))
 		{
 			const uint32_t tie_depth = binningTieDepth(key.x, packed_begin_bit);
+#ifndef __HIP_PLATFORM_AMD__
 			const uint32_t equal = __match_any_sync(kFullMask, tie_depth);
+#endif
 			const uint32_t starts_run = __ballot_sync(kFullMask, tie_prev == 0u);
 			const uint32_t heads = starts_run | 1u;
 			const uint32_t upto = kFullMask >> (31 - lane);
@@ -256,7 +266,15 @@ __global__ void __launch_bounds__(kTileRangeThreads) identifyTileRangesAndRankTi
 			const uint32_t run = tied ? ((later & (0u - later)) - 1u) & (0u - (1u << head)) : 0u;
 			const uint32_t self = 1u << lane;
 			const TieDepthBits tie_bits = tieDepthBits(tie_depth);
+#ifdef __HIP_PLATFORM_AMD__
+			// Lanes with the same tie depth are the "not above" lanes that are not below,
+			// which the depth-bit ballots already give; __match_any_sync is a slow loop on HIP.
+			uint32_t below, not_above;
+			warpTieDepthMasks(tie_depth, tie_bits, below, not_above);
+			const uint32_t equal = not_above & ~below;
+#else
 			const uint32_t below = warpTieDepthBelow(tie_depth, tie_bits);
+#endif
 			uint32_t rank = __popc(below & run) + warpTieIdRank(equal & run & ~self, self - 1u, splat, splat);
 			uint32_t start = base + (uint32_t)head;
 			const bool first_run = tied && head == 0;

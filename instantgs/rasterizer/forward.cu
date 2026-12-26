@@ -1112,7 +1112,11 @@ __device__ __forceinline__ uint32_t storeTile(const cg::thread_block& block, con
 		last = 0u;
 	if constexpr (kStoresTraining<VARIANT>)
 	{
+#ifdef __HIP_PLATFORM_AMD__
+		last = BlockReduce(temp_storage).Reduce(last & kContributorMask, [](const uint32_t x, const uint32_t y) { return x > y ? x : y; });
+#else
 		last = BlockReduce(temp_storage).Reduce(last & kContributorMask, cub::Max());
+#endif
 		if (block.thread_rank() == 0)
 		{
 			max_contrib[tile_id] = last;
@@ -1244,7 +1248,11 @@ __device__ __forceinline__ void addEarlierColorToBucketStates(uint2* __restrict_
 }
 
 template <ForwardVariant VARIANT>
+#ifdef __HIP_PLATFORM_AMD__
+__device__ __forceinline__ void renderTileSplits(const FORWARD::TileSplit tile_split, const uint32_t tile_splits,
+#else
 __device__ __noinline__ void renderTileSplits(const FORWARD::TileSplit tile_split, const uint32_t tile_splits,
+#endif
 	const uint2* __restrict__ ranges, const uint32_t* __restrict__ point_list,
 	const uint32_t* __restrict__ per_tile_bucket_offset, uint32_t* __restrict__ bucket_to_tile,
 	uint2* __restrict__ sampled_T_ar, const int bucket_shift, const int tile_split_len,
@@ -1435,7 +1443,16 @@ renderCUDA(const FORWARD::TileSplit tile_split, const uint2* __restrict__ ranges
 	__shared__ __align__(16) Splat2RowCoefficients collected_rows[BLOCK_Y * (BLOCK_SIZE / 2)];
 	__shared__ __align__(8) __half2 collected_slope[BLOCK_SIZE / 2];
 	__shared__ Splat2RGB collected_rgb[BLOCK_SIZE / 2];
+#ifdef __HIP_PLATFORM_AMD__
+	// A constant aggregate of shared-memory addresses becomes a static initializer the
+	// AMD backend rejects, so the pointers are assigned one by one.
+	CollectedSplats collected;
+	collected.rows = collected_rows;
+	collected.slope = collected_slope;
+	collected.rgb = collected_rgb;
+#else
 	const CollectedSplats collected = {collected_rows, collected_slope, collected_rgb};
+#endif
 	__shared__ typename BlockReduce::TempStorage temp_storage;
 	if ((int)linear_block >= tile_split.num_workers)
 		renderTile<VARIANT>(block, orderedTile(linear_block - (uint32_t)tile_split.num_workers, tile_order),

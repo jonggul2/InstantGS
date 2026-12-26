@@ -10,11 +10,21 @@ namespace launch_graph {
 
 constexpr int kMaxArgs = 40;
 constexpr unsigned int kMaxArgBytes = 704;
+#ifdef __HIP_PLATFORM_AMD__
+// The sort records four kernels a pass instead of one, so the list is longer. Records are
+// launched in order (see Graph::launch), so dependency masks past bit 31 are never consulted.
+constexpr int kMaxRecords = 48;
+#else
 constexpr int kMaxRecords = 24;
+#endif
 // A deps value is a mask of earlier records, or the all-ones value that means the record just before.
 constexpr unsigned int kAfterPrevious = 0xFFFFFFFFu;
+#ifdef __HIP_PLATFORM_AMD__
+constexpr unsigned int recordBit(int i) { return 1u << (i & 31); }
+#else
 constexpr unsigned int recordBit(int i) { return 1u << i; }
 static_assert(kMaxRecords < 32, "dependency masks are 32-bit and reserve the all-ones value");
+#endif
 static_assert(CUDART_VERSION >= 12000, "launch_graph updates a graph node's kernel in place: CUDA 12 or newer");
 
 struct Record
@@ -161,6 +171,11 @@ public:
 	{
 		if (list.count == 0)
 			return cudaSuccess;
+#ifdef __HIP_PLATFORM_AMD__
+		// Launch in record order on the stream. Every dependency mask names earlier records only,
+		// so stream order satisfies it.
+		return list.launchDirect(stream);
+#else
 		Slot* s = find(list);
 		cudaError_t e = cudaSuccess;
 		if (s == nullptr)
@@ -194,6 +209,7 @@ public:
 		s->last = ++clock_;
 		hint_ = (int)(s - slots_);
 		return cudaSuccess;
+#endif
 	}
 
 private:

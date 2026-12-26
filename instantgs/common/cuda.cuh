@@ -44,7 +44,11 @@ __device__ __forceinline__ unsigned int clampedCount(const unsigned int* count, 
 
 __device__ __forceinline__ void prefetchL2(const void* line)
 {
+#ifdef __HIP_PLATFORM_AMD__
+	(void)line; // no prefetch instruction
+#else
 	asm volatile("prefetch.global.L2 [%0];" :: "l"(line));
+#endif
 }
 
 template <typename T, int WIDTH = 32>

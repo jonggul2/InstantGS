@@ -36,6 +36,11 @@ inline constexpr size_t onesweepBlocks(unsigned int capacity)
 	return ((size_t)capacity + kTileItems - 1) / kTileItems;
 }
 
+#ifdef __HIP_PLATFORM_AMD__
+constexpr int kChunkTiles = 64;
+inline constexpr size_t chunkRows(size_t tiles) { return (tiles + kChunkTiles - 1) / kChunkTiles; }
+
+#endif
 constexpr size_t kScratchAlignment = 256;
 static_assert(kScratchAlignment % 16 == 0);
 
@@ -48,7 +53,12 @@ inline constexpr TempLayout layout(unsigned int cap, int num_passes)
 	L.off_done = o;
 	L.off_state = L.off_done + sizeof(unsigned int);
 	o = alignUp(L.off_state + kStateWords * sizeof(unsigned int), kScratchAlignment);
+#ifdef __HIP_PLATFORM_AMD__
+	// A pass's region holds the per-tile digit rows, then one row per chunk of tiles.
+	L.lookback_bytes = alignUp((blocks + chunkRows(blocks)) * kRadixDigits * sizeof(AtomicOffsetT), kScratchAlignment);
+#else
 	L.lookback_bytes = alignUp(blocks * kRadixDigits * sizeof(AtomicOffsetT), kScratchAlignment);
+#endif
 	L.off_lookback = o; o = alignUp(o + (size_t)num_passes * L.lookback_bytes, kScratchAlignment);
 	L.total = o + kScratchAlignment;
 	return L;

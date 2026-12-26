@@ -24,6 +24,10 @@ namespace
 {
 constexpr double kScratchHeadroom = 0.125;
 
+#ifdef __HIP_PLATFORM_AMD__
+// The virtual-memory calls are part of the HIP runtime itself, so they are called directly.
+#define DRIVER(name) (&name)
+#else
 template <typename Entry>
 Entry driverEntry(const char* name)
 {
@@ -33,12 +37,17 @@ Entry driverEntry(const char* name)
 	return reinterpret_cast<Entry>(entry);
 }
 #define DRIVER(name) driverEntry<decltype(&name)>(#name)
+#endif
 
 const char* driverErrorString(const CUresult result)
 {
+#ifdef __HIP_PLATFORM_AMD__
+	return hipGetErrorString(result);
+#else
 	const char* text = "unknown error";
 	DRIVER(cuGetErrorString)(result, &text);
 	return text;
+#endif
 }
 
 void driverCheck(const CUresult result, const char* operation)
@@ -49,7 +58,11 @@ void driverCheck(const CUresult result, const char* operation)
 struct DeviceRange
 {
 	struct Handle { size_t bytes; CUmemGenericAllocationHandle handle; };
+#ifdef __HIP_PLATFORM_AMD__
+	char* base = nullptr;
+#else
 	CUdeviceptr base = 0;
+#endif
 	size_t reserved = 0, mapped = 0, granularity = 0;
 	CUmemAllocationProp prop = {};
 	std::vector<Handle> handles;
@@ -59,6 +72,39 @@ struct DeviceRange
 };
 size_t g_device_range_bytes = 0;
 
+#ifdef __HIP_PLATFORM_AMD__
+// Released ranges are kept, memory and all, and handed to later buffers. On ROCm 7.1 / gfx1201, memory mapped
+// into a range that was freed and reserved again faults on its first write (a multi-scene run failed from its
+// third scene four times in six), and unmapping without freeing the range does not return the memory. Reuse
+// avoids both. The cost: device memory is not returned between scenes, and each range stays as large as it has
+// ever grown, so g_device_range_bytes counts pooled ranges too.
+std::vector<DeviceRange*> g_range_pool;
+
+// The pooled range on this device that fits bytes most closely, or the largest one if none is big enough.
+DeviceRange* takePooledRange(const int device, const size_t bytes)
+{
+	size_t best = g_range_pool.size();
+	for (size_t i = 0; i < g_range_pool.size(); ++i)
+	{
+		const DeviceRange& range = *g_range_pool[i];
+		if (range.prop.location.id != device)
+			continue;
+		if (best == g_range_pool.size())
+			best = i;
+		const size_t have = g_range_pool[best]->mapped;
+		if (have >= bytes ? (range.mapped >= bytes && range.mapped < have) : range.mapped > have)
+			best = i;
+	}
+	if (best == g_range_pool.size())
+		return nullptr;
+	DeviceRange* const range = g_range_pool[best];
+	// Cleared, so that the new buffer never sees the previous owner's data.
+	C10_CUDA_CHECK(cudaMemset(range->base, 0, range->mapped));
+	g_range_pool.erase(g_range_pool.begin() + (ptrdiff_t)best);
+	return range;
+}
+
+#endif
 DeviceRange* reserveDeviceRange(const int device)
 {
 	auto range = std::make_unique<DeviceRange>();
@@ -71,7 +117,13 @@ DeviceRange* reserveDeviceRange(const int device)
 	C10_CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
 	range->reserved = (total_bytes + range->granularity - 1) / range->granularity * range->granularity;
 	static const auto reserve = DRIVER(cuMemAddressReserve);
+#ifdef __HIP_PLATFORM_AMD__
+	void* reserved_base = nullptr;
+	driverCheck(reserve(&reserved_base, range->reserved, 0, nullptr, 0), "cuMemAddressReserve");
+	range->base = static_cast<char*>(reserved_base);
+#else
 	driverCheck(reserve(&range->base, range->reserved, 0, 0, 0), "cuMemAddressReserve");
+#endif
 	return range.release();
 }
 
@@ -96,7 +148,11 @@ void mapDeviceRange(DeviceRange& range, const size_t bytes, const char* field)
 	}
 	TORCH_CHECK(created == CUDA_SUCCESS, "cuMemCreate of ", handle_bytes, " bytes for state buffer ", field, ": ",
 		driverErrorString(created));
+#ifdef __HIP_PLATFORM_AMD__
+	char* const at = range.base + range.mapped;
+#else
 	const CUdeviceptr at = range.base + range.mapped;
+#endif
 	const CUresult mapped = map(at, handle_bytes, 0, handle, 0);
 	if (mapped != CUDA_SUCCESS)
 	{
@@ -104,7 +160,12 @@ void mapDeviceRange(DeviceRange& range, const size_t bytes, const char* field)
 		driverCheck(mapped, "cuMemMap");
 	}
 	const CUmemAccessDesc access = {range.prop.location, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
+#ifdef __HIP_PLATFORM_AMD__
+	// HIP sets access on a range from its reserved base; a call at an offset is rejected.
+	const CUresult accessible = set_access(range.base, range.mapped + handle_bytes, &access, 1);
+#else
 	const CUresult accessible = set_access(at, handle_bytes, &access, 1);
+#endif
 	if (accessible != CUDA_SUCCESS)
 	{
 		range.unmap(at, handle_bytes);
@@ -120,6 +181,10 @@ void releaseDeviceRange(void* context) noexcept
 {
 	DeviceRange* const range = static_cast<DeviceRange*>(context);
 	cudaDeviceSynchronize();
+#ifdef __HIP_PLATFORM_AMD__
+	// The range goes back to the pool with its memory still mapped (see g_range_pool).
+	g_range_pool.push_back(range);
+#else
 	CUdeviceptr at = range->base;
 	for (const DeviceRange::Handle& handle : range->handles)
 	{
@@ -130,6 +195,7 @@ void releaseDeviceRange(void* context) noexcept
 	range->address_free(range->base, range->reserved);
 	g_device_range_bytes -= range->mapped;
 	delete range;
+#endif
 }
 
 void growInPlace(at::Tensor& t, const size_t n, const char* field)
@@ -138,6 +204,10 @@ void growInPlace(at::Tensor& t, const size_t n, const char* field)
 	const int64_t size = (int64_t)n, none = 0;
 	if (range == nullptr)
 	{
+#ifdef __HIP_PLATFORM_AMD__
+		range = takePooledRange((int)t.get_device(), n * t.element_size());
+		if (range == nullptr)
+#endif
 		range = reserveDeviceRange((int)t.get_device());
 		t.set_(c10::Storage(c10::Storage::use_byte_size_t(), 0,
 			at::DataPtr(reinterpret_cast<void*>(range->base), range, &releaseDeviceRange, t.device())),
