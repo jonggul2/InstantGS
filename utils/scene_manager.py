@@ -1,6 +1,9 @@
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from importlib.util import find_spec
+from pathlib import Path
 from utils.image_prefetch import ImagePrefetch, decode_pool
 
 
@@ -17,9 +20,13 @@ class SceneManager:
         return prefetch, cam_extrinsics
 
     def __iter__(self):
-        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        # A ROCm build keeps PyTorch's default allocator (on ROCm 7.1, PyTorch returns wrong data the first time
+        # an expandable segment grows) and has no driver context to retain.
+        rocm = rocm_build()
+        if not rocm:
+            os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         with ThreadPoolExecutor(max_workers=1) as pool:
-            ready = pool.submit(retain_cuda_context)
+            ready = pool.submit((lambda: None) if rocm else retain_cuda_context)
             import torch
             ready.result()
         from utils.general_utils import safe_state
@@ -39,6 +46,15 @@ class SceneManager:
         if self.index + 1 < len(self.jobs):
             with suppress(Exception):
                 self.prefetched[self.index + 1] = self.start_prefetch(self.jobs[self.index + 1])
+
+
+def rocm_build():
+    """True when PyTorch is a ROCm build. Read from torch/version.py, so torch itself is not imported yet."""
+    spec = find_spec("torch")
+    if spec is None or spec.origin is None:
+        return False  # importing torch reports what is missing
+    version = Path(spec.origin).with_name("version.py").read_text()
+    return re.search(r"^hip\b[^=]*=\s*['\"]", version, re.MULTILINE) is not None
 
 
 def retain_cuda_context():

@@ -18,6 +18,13 @@ if (binary / "x86_64-conda-linux-gnu-gcc").is_file() and (binary / "nvcc").is_fi
     os.environ["CUDAHOSTCXX"] = os.environ["CXX"]
 
 import torch
+
+if torch.version.hip is not None:
+    # A ROCm build of PyTorch: build for AMD GPUs with hipcc.
+    import runpy
+    runpy.run_path(str(here / "setup_hip.py"), run_name="__main__")
+    sys.exit(0)
+
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 
 # Compile one file per CPU, at most one per GiB of free memory (the largest needs 0.93 GiB). MAX_JOBS overrides it.
@@ -57,7 +64,9 @@ class BuildWithViewer(BuildExtension):
 
 package, viewer = Path("instantgs"), Path("viewer")
 context_source, loader_source = package / "interface/context.cpp", package / "interface/image_loader.cpp"
-files = [*package.rglob("*"), *viewer.glob("*"), *viewer.glob("third_party/**/*")]
+# instantgs/hip holds the AMD build's own sources and its stand-ins for the CUDA headers.
+files = [*(path for path in package.rglob("*") if package / "hip" not in path.parents),
+         *viewer.glob("*"), *viewer.glob("third_party/**/*")]
 # Ninja starts jobs in this order: the CUDA files take longest.
 sources = sorted((str(path) for path in files
                   if path.suffix in {".cpp", ".cu"} and path not in (context_source, loader_source)),
