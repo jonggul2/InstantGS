@@ -37,6 +37,23 @@ conda env create --file environment.yml
 conda activate instantgs
 ```
 
+### AMD GPUs
+
+An AMD build runs on ROCm through HIP. It needs Linux, a Radeon GPU with 32-lane waves (tested on an RX 9070 XT,
+gfx1201), the ROCm 7.1 HIP SDK (`hipcc` with the hipCUB and rocPRIM headers) and a ROCm build of PyTorch.
+`setup.py` sees the ROCm build of PyTorch and compiles with `hipcc` for the architecture of the visible GPU
+(`HIP_VISIBLE_DEVICES` selects it when there are several).
+
+```bash
+conda env create --file environment-rocm.yml
+conda activate instantgs-rocm
+pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/rocm7.1
+pip install --no-build-isolation .
+```
+
+Training and evaluation run as below. The viewer is not built. [instantgs/hip](instantgs/hip/README.md) describes
+what differs from the CUDA build.
+
 ## Datasets
 
 Download the three benchmark archives and unzip them into `data/`:
@@ -114,6 +131,17 @@ Averages per benchmark on one RTX 5090. Time is the training time and N is the n
 | InstantGS (Quality) | Mip-NeRF360 | 2.41 | 28.17 | 0.834 | 0.195 | 3683 | 3.3M |
 | | Tanks&Temples | 1.91 | 24.66 | 0.874 | 0.146 | 3671 | 1.8M |
 | | Deep Blending | 1.07 | 30.45 | 0.914 | 0.233 | 7567 | 1.6M |
+
+The AMD build on one Radeon RX 9070 XT (ROCm 7.1), one run:
+
+| Method | Dataset | Time (s) | PSNR | SSIM | LPIPS | FPS | N |
+|---|---|---|---|---|---|---|---|
+| InstantGS | Mip-NeRF360 | 2.67 | 27.32 | 0.822 | 0.216 | 1648 | 1.5M |
+| | Tanks&Temples | 2.26 | 23.62 | 0.857 | 0.172 | 1778 | 0.8M |
+| | Deep Blending | 1.66 | 30.20 | 0.910 | 0.252 | 2909 | 0.8M |
+| InstantGS (Quality) | Mip-NeRF360 | 10.54 | 28.16 | 0.834 | 0.195 | 953 | 3.3M |
+| | Tanks&Temples | 8.09 | 24.63 | 0.874 | 0.146 | 1036 | 1.8M |
+| | Deep Blending | 5.29 | 30.35 | 0.914 | 0.233 | 1887 | 1.6M |
 
 ## Citation
 
