@@ -192,28 +192,44 @@ __forceinline__ __device__ vec3 dnormvdv(const vec3 direction, const vec3 gradie
 __device__ __forceinline__ float rcpApprox(const float x)
 {
 	float y;
+#ifdef __HIP_PLATFORM_AMD__
+	y = __builtin_amdgcn_rcpf(x); // v_rcp_f32
+#else
 	asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+#endif
 	return y;
 }
 
 __device__ __forceinline__ float sqrtApprox(const float x)
 {
 	float y;
+#ifdef __HIP_PLATFORM_AMD__
+	y = __builtin_amdgcn_sqrtf(x); // v_sqrt_f32
+#else
 	asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+#endif
 	return y;
 }
 
 __device__ __forceinline__ float rsqrtApprox(const float x)
 {
 	float y;
+#ifdef __HIP_PLATFORM_AMD__
+	y = __builtin_amdgcn_rsqf(x); // v_rsq_f32
+#else
 	asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+#endif
 	return y;
 }
 
 __device__ __forceinline__ float divApprox(const float a, const float b)
 {
 	float y;
+#ifdef __HIP_PLATFORM_AMD__
+	y = a * __builtin_amdgcn_rcpf(b); // v_rcp_f32
+#else
 	asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b));
+#endif
 	return y;
 }
 
@@ -222,7 +238,11 @@ constexpr float kLog2e = 1.4426950408889634f, kLn2 = 0.6931471805599453f;
 __device__ __forceinline__ float exp2Approx(const float x)
 {
 	float y;
+#ifdef __HIP_PLATFORM_AMD__
+	y = __builtin_amdgcn_exp2f(x); // v_exp_f32
+#else
 	asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+#endif
 	return y;
 }
 
@@ -234,7 +254,11 @@ __device__ __forceinline__ float expApprox(const float x)
 __device__ __forceinline__ float log2Approx(const float x)
 {
 	float y;
+#ifdef __HIP_PLATFORM_AMD__
+	y = __builtin_amdgcn_logf(x); // v_log_f32 (base 2)
+#else
 	asm("lg2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+#endif
 	return y;
 }
 
@@ -259,9 +283,14 @@ __device__ __forceinline__ float maxPropagateNaN(float a, float b) { return (isn
 
 __device__ __forceinline__ __half2 h2exp2Approx(const __half2 input)
 {
+#ifdef __HIP_PLATFORM_AMD__
+	// V_exp_f16 on each half.
+	return __half2{__builtin_elementwise_exp2(input.data)};
+#else
 	__half2 output;
 	asm("ex2.approx.f16x2 %0, %1;"
 		: "=r"(*reinterpret_cast<unsigned int*>(&output))
 		: "r"(*reinterpret_cast<const unsigned int*>(&input)));
 	return output;
+#endif
 }

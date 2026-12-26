@@ -91,10 +91,18 @@ __device__ __forceinline__ float pixelGradient(const LossWeights& weights, float
 }
 
 __device__ __forceinline__ void prefetchL1(const void* address) {
+#ifdef __HIP_PLATFORM_AMD__
+  (void)address;
+#else
   asm volatile("prefetch.global.L1 [%0];" ::"l"(address));
+#endif
 }
 __device__ __forceinline__ void prefetchL2(const void* address) {
+#ifdef __HIP_PLATFORM_AMD__
+  (void)address;
+#else
   asm volatile("prefetch.global.L2 [%0];" ::"l"(address));
+#endif
 }
 
 constexpr int kStripColumns = kWarpSize - 2 * kStripHalo;
